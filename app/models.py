@@ -157,6 +157,9 @@ class RoundResponse(BaseModel):
     nodes: list[NodeStatus]
     sources: dict[str, SourceUsage]
     note: str | None = None
+    copy_id: int | None = Field(
+        None, description="为 null 时表示原环境；为副本号时表示该试验副本内的轮次结果"
+    )
 
 
 class StatusResponse(BaseModel):
@@ -170,3 +173,58 @@ class StatusResponse(BaseModel):
     nodes: list[NodeStatus]
     sources: dict[str, SourceUsage]
     attempts: list[AttemptReport]
+    copy_id: int | None = Field(
+        None, description="为 null 时表示原环境；为副本号时表示该试验副本的状态"
+    )
+
+
+class CopyCreateRequest(BaseModel):
+    """创建试验副本的请求：两项创建预算（只约束创建过程）。"""
+
+    max_new_entries: int = Field(
+        ...,
+        strict=True,
+        ge=0,
+        description="新增文件条目数上限：复制过程中在副本目录内新建的文件数（含临时文件）",
+    )
+    max_new_body_bytes: int = Field(
+        ...,
+        strict=True,
+        ge=0,
+        description="新增正文字节上限：复制过程中新写入的文件内容字节（含临时文件与元数据）；"
+        "硬链接复用盘上已有正文不占此项",
+    )
+
+
+class CopyCreateResponse(BaseModel):
+    """试验副本创建结果：返回两项实际峰值与副本定位信息。"""
+
+    copy_id: int = Field(..., description="副本号；重启后用同一副本号继续操作")
+    round_id: int = Field(..., description="副本内固定的轮次号（与原环境中断轮次同时点）")
+    status: Literal["completed", "interrupted", "infeasible"]
+    max_new_entries: int
+    max_new_body_bytes: int
+    peak_new_entries: int = Field(..., description="创建期间新增文件条目数的实际峰值（含临时文件）")
+    peak_new_body_bytes: int = Field(
+        ..., description="创建期间新增正文字节的实际峰值（含临时文件与元数据）"
+    )
+    note: str | None = None
+
+
+class CopyInfo(BaseModel):
+    """试验副本清单条目。"""
+
+    copy_id: int
+    round_id: int
+    status: Literal["completed", "interrupted", "infeasible"] | None
+    target_node: str | None
+    max_new_entries: int
+    max_new_body_bytes: int
+    peak_new_entries: int
+    peak_new_body_bytes: int
+    created_at: str
+    note: str | None = None
+
+
+class CopyListResponse(BaseModel):
+    copies: list[CopyInfo]

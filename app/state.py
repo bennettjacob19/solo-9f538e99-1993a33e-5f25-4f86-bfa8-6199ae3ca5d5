@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
+from typing import Callable
 
 from .errors import PreheatError
 from .models import (
@@ -35,11 +36,20 @@ class RoundState:
 
 
 class RoundManager:
-    def __init__(self, store: LocalStore):
+    def __init__(
+        self,
+        store: LocalStore,
+        copy_id: int | None = None,
+        persist_cb: Callable[[dict], None] | None = None,
+    ):
         self.store = store
+        # copy_id 为 None 表示原环境；整数表示对应试验副本
+        self.copy_id = copy_id
         self._lock = asyncio.Lock()
         self._round: RoundState | None = None
         self._next_id = 1
+        # 试验副本在每次状态变化后通过该回调把轮次状态落盘（原环境为 None）
+        self._persist_cb = persist_cb
 
     # ---------- 对外入口 ----------
 
@@ -56,13 +66,17 @@ class RoundManager:
                 sent={k: 0 for k in caps},
             )
             self._round = state
-            return self._run_attempt(state, request.interrupt)
+            response = self._run_attempt(state, request.interrupt)
+            self._persist()
+            return response
 
     async def retry(self, interrupt: InterruptSpec | None) -> RoundResponse:
         async with self._lock:
             if self._round is None or not self._round.active:
                 raise PreheatError("当前没有可重试的轮次（先提交一轮预热）")
-            return self._run_attempt(self._round, interrupt)
+            response = self._run_attempt(self._round, interrupt)
+            self._persist()
+            return response
 
     async def status(self) -> StatusResponse:
         async with self._lock:
@@ -76,7 +90,53 @@ class RoundManager:
                 self.store.reset_nodes()
             self._round = None
             self._next_id = 1
+            self._persist()
             return {"reset": "all" if wipe_registry else "nodes", "ok": True}
+
+    # ---------- 快照与恢复（试验副本固定时点 / 重启续用） ----------
+
+    def export_round(self) -> dict | None:
+        """把当前轮次导出为可 JSON 持久化的纯数据快照。"""
+        if self._round is None:
+            return None
+        state = self._round
+        return {
+            "round_id": state.round_id,
+            "request": state.request.model_dump(),
+            "caps": dict(state.caps),
+            "sent": dict(state.sent),
+            "attempts": [report.model_dump() for report in state.attempts],
+            "status": state.status,
+            "active": state.active,
+            "last_note": state.last_note,
+            "next_id": self._next_id,
+        }
+
+    def import_round(self, snapshot: dict | None) -> None:
+        """从 export_round 产生的快照恢复轮次（重启后续用同一副本号）。"""
+        if not snapshot:
+            self._round = None
+            self._next_id = 1
+            return
+        state = RoundState(
+            round_id=snapshot["round_id"],
+            request=RoundRequest.model_validate(snapshot["request"]),
+            caps=dict(snapshot["caps"]),
+            sent=dict(snapshot["sent"]),
+            attempts=[AttemptReport.model_validate(item) for item in snapshot.get("attempts", [])],
+            status=snapshot["status"],
+            active=snapshot["active"],
+            last_note=snapshot.get("last_note"),
+        )
+        self._round = state
+        self._next_id = snapshot.get("next_id", state.round_id + 1)
+
+    def has_active_round(self) -> bool:
+        return self._round is not None and self._round.active
+
+    def _persist(self) -> None:
+        if self._persist_cb is not None:
+            self._persist_cb(self.export_round())
 
     # ---------- 校验 ----------
 
@@ -279,6 +339,7 @@ class RoundManager:
             nodes=self._node_statuses(state),
             sources=self._source_usage(state),
             note=note,
+            copy_id=self.copy_id,
         )
 
     def _status(self) -> StatusResponse:
@@ -294,6 +355,7 @@ class RoundManager:
                 nodes=[],
                 sources={},
                 attempts=[],
+                copy_id=self.copy_id,
             )
         state = self._round
         return StatusResponse(
@@ -307,4 +369,5 @@ class RoundManager:
             nodes=self._node_statuses(state),
             sources=self._source_usage(state),
             attempts=list(state.attempts),
+            copy_id=self.copy_id,
         )
